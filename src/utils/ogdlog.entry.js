@@ -94,11 +94,34 @@ function slog(app_id, app_version) {
     self.logger = new OGDLogger(String(app_id), String(app_version), LOG_VERSION);
     self.events = CrystalEvents;
 
+    // --- OGD 1.0 enrichment: game_state and player_history -------------------
+    // Both are derived from the payloads the game ALREADY sends, so no call site
+    // in gameplayScene.js changes. Kept to small scalars on purpose: every field
+    // here is paid on every event (game_state) or every POST (player_history),
+    // and in a browser each player action flushes its own POST.
+    //
+    // game_state answers "where was the player just before this event" on the
+    // events that do not carry it themselves (a rotate or a museum close says
+    // nothing about the board). Short keys, two scalars, no nesting:
+    //   stab = crystal stability 0..1, the game's core guiding variable
+    //   nmol = molecules currently placed
+    self.state = { stab: 0, nmol: 0 };
+
+    // player_history is cumulative progress the player cannot see mid-session:
+    //   lv = levels completed this session, st = stars earned across all levels
+    self.history = { lv: 0, st: 0 };
+
     // simplelog appended &player_id=... to the request URL; the package carries
-    // the same value as the OGD user id.
-    if (self.player_id) {
-        self.logger.setUserId(self.player_id);
-    }
+    // the same value as the OGD user id. NOTE: the game's existing player_id URL
+    // param IS the v1.0 `player_id` schema element -- it is fed straight through
+    // via setUserId() rather than being duplicated into game_state.
+    // setUserId's second argument becomes the `player_history` form field, and
+    // it is sent whether or not a player_id is present.
+    self.pushHistory = function () {
+        self.logger.setUserId(self.player_id, self.history);
+    };
+    self.pushHistory();
+    // ------------------------------------------------------------------------
 
     // Resolves a legacy log_data object to one of CrystalEvents. The simplelog
     // era encoded a custom event as event:"CUSTOM" plus a numeric event_custom,
@@ -137,7 +160,41 @@ function slog(app_id, app_version) {
             event_data[k] = data[k];
         }
 
+        // --- enrichment: read state out of the payload already in flight ------
+        // game_state must describe the instant BEFORE the event, so it is
+        // attached first and only then advanced. Nothing new is computed by the
+        // game; these values are already inside event_data_complex.
+        self.logger.setGameState(self.state);
         self.logger.logEvent(evt.id, evt.name, event_data);
+
+        let payload = null;
+        if (typeof data.event_data_complex === "string") {
+            try { payload = JSON.parse(data.event_data_complex); } catch (e) { payload = null; }
+        } else if (data.event_data_complex && typeof data.event_data_complex === "object") {
+            payload = data.event_data_complex;
+        }
+        if (payload) {
+            if (typeof payload.endStability === "number") self.state.stab = payload.endStability;
+            else if (typeof payload.stability === "number") self.state.stab = payload.stability;
+            if (typeof payload.numMolecules === "number") self.state.nmol = payload.numMolecules;
+        }
+        if (evt.name === "MOLECULE_RELEASE") self.state.nmol++;
+        if (evt.name === "CLEAR_BTN_PRESS") self.state.nmol = 0;
+        if (evt.name === "COMPLETE") {
+            self.state.nmol = 0;
+            self.history.lv++;
+            // log_grow_press() appends every level's star count to the payload,
+            // so the running total is already on the wire.
+            if (payload) {
+                let stars = 0;
+                for (const k of Object.keys(payload)) {
+                    if (/^\d+$/.test(k) && typeof payload[k] === "number") stars += payload[k];
+                }
+                self.history.st = stars;
+            }
+            self.pushHistory();
+        }
+        // ---------------------------------------------------------------------
     };
 
     self.flush = function () {
