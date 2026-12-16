@@ -41,7 +41,9 @@ if (!fs.existsSync(bundle)) {
 }
 
 const sandbox = Object.assign({}, sandboxBase, {
-    location: { search: "", replace: () => {} },
+    // A valid study player_id, so the batch asserted below is the one a real
+    // study participant produces: player_id and player_history both populated.
+    location: { search: "?player_id=a123", replace: () => {} },
     document: { cookie: "" },
 });
 sandbox.window = sandbox;
@@ -114,7 +116,8 @@ check(mySlog.logger.getSchemaVersion() === DEFAULT_SCHEMA,
 // The real call sites, with their real payload shapes.
 mySlog.log({ level: 1, event: "BEGIN", event_data_complex: JSON.stringify({ 0: true }) });
 mySlog.log({ level: 1, event: "CUSTOM", event_custom: 1,
-    event_data_complex: JSON.stringify({ event_custom: "MOLECULE_RELEASE", molecule: "H2O", position: { x: 2, y: 5 } }) });
+    event_data_complex: JSON.stringify({ event_custom: "MOLECULE_RELEASE", molecule: "H2O", position: { x: 2, y: 5 },
+        startStability: 0.412, endStability: 0.571 }) });
 mySlog.log({ level: 1, event: "CUSTOM", event_custom: 2,
     event_data_complex: JSON.stringify({ event_custom: "MOLECULE_ROTATE", degrees: 90 }) });
 mySlog.log({ level: 1, event: "CUSTOM", event_custom: 3,
@@ -153,6 +156,68 @@ check(events.every(e => !("level" in dataOf(e))), "level moved out of event_data
 check(JSON.parse(dataOf(events[1]).event_data_complex).molecule === "H2O",
       "original event_data_complex payload preserved verbatim");
 check(events.length === 8, "all eight events in the batch");
+
+// --- OGD 1.0 enrichment -----------------------------------------------------
+// game_state and player_history are derived inside the shim from payloads the
+// game already sends, so these assert the derivation, not just the presence.
+const stateOf = (e) => typeof e.game_state === "string" ? JSON.parse(e.game_state) : (e.game_state || {});
+
+check(events.every(e => "game_state" in e), "every event carries game_state");
+check(events.every(e => {
+    const s = stateOf(e);
+    return typeof s.stab === "number" && typeof s.nmol === "number";
+}), "game_state is exactly the two scalars {stab, nmol}");
+check(events.every(e => Object.keys(stateOf(e)).length === 2),
+      "game_state carries no extra fields (bloat guard)");
+
+// game_state describes the instant BEFORE the event: the first event of the
+// session must therefore still show the initial board.
+check(stateOf(events[0]).nmol === 0 && stateOf(events[0]).stab === 0,
+      "game_state on the first event is the pre-event state (empty board)");
+// MOLECULE_RELEASE carries endStability 0.571 and is followed by a rotate, so
+// the rotate's pre-event state must show the stability the release ended at.
+check(stateOf(events[2]).stab === 0.571,
+      "game_state.stab on MOLECULE_ROTATE is the stability the previous release ended at");
+check(stateOf(events[2]).nmol === 1,
+      "game_state.nmol counts the molecule placed by the previous release");
+// CLEAR_BTN_PRESS resets the board, so the event after it sees nmol back at 0.
+const clearIdx = events.findIndex(e => e.event_name === "CLEAR_BTN_PRESS");
+check(clearIdx > 0 && stateOf(events[clearIdx + 1]).nmol === 0,
+      "game_state.nmol returns to 0 after CLEAR_BTN_PRESS");
+
+// player_history rides as a once-per-POST session form field, not per event.
+check(params.get("player_history") !== null,
+      "player_history is sent as a session form field");
+const hist = JSON.parse(params.get("player_history"));
+check(typeof hist.lv === "number" && typeof hist.st === "number" &&
+      Object.keys(hist).length === 2,
+      "player_history is exactly the two counters {lv, st}");
+
+// player_id: the game's existing URL param feeds the v1.0 schema element
+// directly rather than being duplicated into game_state or event_data.
+check(params.get("player_id") === "a123",
+      "the game's player_id URL param feeds the v1.0 player_id element");
+check(events.every(e => !("player_id" in stateOf(e))),
+      "player_id is NOT duplicated into game_state");
+check(events.every(e => !("player_id" in dataOf(e))),
+      "player_id is NOT duplicated into event_data");
+
+// game_configuration was measured and deliberately dropped: Crystal has no
+// developer-set simulation parameters, so it would ship an empty {} per POST.
+check(params.get("game_configuration") === null,
+      "game_configuration is not sent (measured at +3.04% for an empty object)");
+
+// The README documents an event_id per event. Assert the documented codes match
+// the bundle, so the table cannot silently drift from the standard.
+const README_IDS = {
+    BEGIN: 3100, COMPLETE: 3101, MOLECULE_RELEASE: 4101, MOLECULE_ROTATE: 4105,
+    CLEAR_BTN_PRESS: 4001, QUESTION_ANSWER: 2118, MUSEUM_CLOSE: 2102, BACK_TO_MENU: 1200,
+};
+check(Object.entries(README_IDS).every(([n, id]) => CrystalEvents[n] && CrystalEvents[n].id === id),
+      "every event_id matches the code documented in README.md");
+check(events.every(e => README_IDS[e.event_name] === e.event_id),
+      "the event_ids on the wire match the README table");
+// ----------------------------------------------------------------------------
 
 // Endpoint must be whatever the module ships with -- this port sets no override.
 check(url.origin + url.pathname === DEFAULT_ENDPOINT,
