@@ -141,18 +141,96 @@ check(params.get("session_id") && params.get("session_id").length === 17, "17-di
 check(JSON.stringify(events.map(e => e.event_name)) ===
       JSON.stringify(["BEGIN","MOLECULE_RELEASE","MOLECULE_ROTATE","QUESTION_ANSWER","MUSEUM_CLOSE","CLEAR_BTN_PRESS","BACK_TO_MENU","COMPLETE"]),
       "event names preserved from the simplelog era (CUSTOM resolved to its real name)");
-check(events.every(e => typeof e.event_id === "number"), "every event carries a numeric event_id");
 check(events.every(e => "event_data" in e), "every event carries event_data (log.php rejects v1.0 events without it)");
-check(events.every(e => "game_segment" in e), "game_segment carries the level");
+check(events.every(e => "game_segment" in e), "game_segment is present on every event");
 check(events.every(e => "session_sequence_index" in e), "session_sequence_index present");
+
+// --- each event's ACTUAL code, paired by position AND name -----------------
+// `typeof event_id === "number"` only catches an undefined OGDEvents path. Both
+// this test and src/utils/ogdlog.entry.js read the SAME CrystalEvents map, so a
+// wrong-but-valid mapping would satisfy a type check in both places and ship
+// silently. Naming the expected enum path per event breaks that agreement: the
+// test now states what each event MUST be rather than echoing whatever the map
+// says. This matters most for Crystal, where the legacy numeric event_custom
+// code (1, 2, 3, 5, 6, 7) is the ONLY thing the game sends -- resolveEvent()
+// has to land on the right row, and only an explicit expectation proves it did.
+// The name is asserted alongside the code so a reordering fails loudly instead
+// of quietly checking the wrong row.
+const EXPECTED_EVENTS = [
+    ["BEGIN",            OGDEvents.Segmentation.ExclusiveTopologicalSegments.StartSegmentLevel],
+    ["MOLECULE_RELEASE", OGDEvents.PlayerAction.PuzzleConstructedResponse.PlaceObjectValid],
+    ["MOLECULE_ROTATE",  OGDEvents.PlayerAction.PuzzleConstructedResponse.EndRotateObject],
+    ["QUESTION_ANSWER",  OGDEvents.NarrativeCommunication.Dialog.SubmitResponse],
+    ["MUSEUM_CLOSE",     OGDEvents.NarrativeCommunication.Dialog.ExitDialog],
+    ["CLEAR_BTN_PRESS",  OGDEvents.PlayerAction.UniversalPlayerActions.CancelSubmission],
+    ["BACK_TO_MENU",     OGDEvents.Meta.MenuApplicationNavigation.OpenMainMenu],
+    ["COMPLETE",         OGDEvents.Segmentation.ExclusiveTopologicalSegments.EndSegmentLevel],
+];
+check(events.length === EXPECTED_EVENTS.length,
+      "the batch holds exactly the " + EXPECTED_EVENTS.length + " events asserted below");
+EXPECTED_EVENTS.forEach(([name, id], i) => {
+    const e = events[i] || {};
+    check(e.event_name === name && e.event_id === id,
+          "events[" + i + "] is " + name + " carrying event_id " + id +
+          " (got " + e.event_name + "/" + e.event_id + ")");
+});
+
+// --- literal pins: catch a silent upstream RENUMBERING ---------------------
+// Every assertion above is expressed in enum paths, so it follows the package
+// wherever it goes -- if opengamedata-log-js renumbered StartSegmentLevel, the
+// game and this test would move together and nothing would fail, while every
+// already-collected row in the database kept the old code. These literals are
+// the only check that can see that happen. There is no documented code table in
+// this repo's README.md to assert against, so the literal lives here with the
+// enum it must equal named beside it.
+// Verified against opengamedata-log-js 3.0.0-rc1 (package.json dependency).
+check(OGDEvents.Segmentation.ExclusiveTopologicalSegments.StartSegmentLevel === 3100,
+      "package code pin: Segmentation.ExclusiveTopologicalSegments.StartSegmentLevel === 3100");
+check(OGDEvents.Segmentation.ExclusiveTopologicalSegments.EndSegmentLevel === 3101,
+      "package code pin: Segmentation.ExclusiveTopologicalSegments.EndSegmentLevel === 3101");
+check(OGDEvents.PlayerAction.PuzzleConstructedResponse.PlaceObjectValid === 4101,
+      "package code pin: PlayerAction.PuzzleConstructedResponse.PlaceObjectValid === 4101");
+check(OGDEvents.PlayerAction.PuzzleConstructedResponse.EndRotateObject === 4105,
+      "package code pin: PlayerAction.PuzzleConstructedResponse.EndRotateObject === 4105");
+check(OGDEvents.NarrativeCommunication.Dialog.SubmitResponse === 2118,
+      "package code pin: NarrativeCommunication.Dialog.SubmitResponse === 2118");
+check(OGDEvents.NarrativeCommunication.Dialog.ExitDialog === 2102,
+      "package code pin: NarrativeCommunication.Dialog.ExitDialog === 2102");
+check(OGDEvents.PlayerAction.UniversalPlayerActions.CancelSubmission === 4001,
+      "package code pin: PlayerAction.UniversalPlayerActions.CancelSubmission === 4001");
+check(OGDEvents.Meta.MenuApplicationNavigation.OpenMainMenu === 1200,
+      "package code pin: Meta.MenuApplicationNavigation.OpenMainMenu === 1200");
 
 // The package serialises event_data to a JSON string on the wire, so parse it
 // back before inspecting the payload.
 const dataOf = (e) => typeof e.event_data === "string" ? JSON.parse(e.event_data) : (e.event_data || {});
+const segOf = (e) => typeof e.game_segment === "string" ? JSON.parse(e.game_segment) : (e.game_segment || {});
 check(events.every(e => !("level" in dataOf(e))), "level moved out of event_data into game_segment");
 check(JSON.parse(dataOf(events[1]).event_data_complex).molecule === "H2O",
       "original event_data_complex payload preserved verbatim");
 check(events.length === 8, "all eight events in the batch");
+
+// --- payload VALUES, not just presence -------------------------------------
+// Every log() call above passed level: 1, and the adapter must move it into the
+// game segment rather than drop it. Asserting the VALUE (not just the key)
+// proves the level the game set is the level that reaches the wire.
+check(events.every(e => segOf(e).level === 1),
+      "game_segment carries level 1 -- the level every log() call above set");
+
+// The game's own payload must round-trip untouched through resolveEvent() and
+// the event_data passthrough. These assert the exact values this test supplied.
+check(JSON.parse(dataOf(events[0]).event_data_complex)["0"] === true,
+      "BEGIN event_data round-trips its {0: true} completion payload");
+const mol = JSON.parse(dataOf(events[1]).event_data_complex);
+check(mol.molecule === "H2O" && mol.position.x === 2 && mol.position.y === 5,
+      "MOLECULE_RELEASE event_data round-trips molecule=H2O at position {x:2, y:5}");
+check(JSON.parse(dataOf(events[2]).event_data_complex).degrees === 90,
+      "MOLECULE_ROTATE event_data round-trips degrees=90");
+const qa = JSON.parse(dataOf(events[3]).event_data_complex);
+check(qa.question === 2 && qa.answer === "b",
+      "QUESTION_ANSWER event_data round-trips question=2, answer=\"b\"");
+check(JSON.parse(dataOf(events[7]).event_data_complex).stability === 0.87,
+      "COMPLETE event_data round-trips the final stability=0.87");
 
 // Endpoint must be whatever the module ships with -- this port sets no override.
 check(url.origin + url.pathname === DEFAULT_ENDPOINT,
